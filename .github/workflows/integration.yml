@@ -36,9 +36,8 @@ jobs:
           done
       - uses: actions/setup-python@v5
         with:
-          # Not "3.x": jaclang and byllm need >= 3.12, and byllm's dependency
-          # fastuuid ships wheels only up to a given Python, so the newest
-          # release can force a Rust source build. Pinned for reproducibility.
-          python-version: "3.12"
-      - run: pip install jsonschema -r ai-roundtable/jac/requirements.txt
+          python-version: "3.12"   # pinned for reproducibility
+      # The only third-party dependency: ai-roundtable's session engine is
+      # plain Python, and the LLM agents are scripted in this check.
+      - run: pip install jsonschema
       - run: python design-studies/integration/run_scenario.py --workspace .

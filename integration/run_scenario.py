@@ -9,17 +9,22 @@ against the real schemas.
       -> depot + registry agree on the feedstock totals
       -> two equal-priority vehicles contend for a port
          -> Tier 1 advisory request (validated by ai-roundtable's ADV-1 rules)
-         -> ai-roundtable's Jac engine answers it with a recommendation
-            (scripted models; this step is skipped if jaclang/byllm are missing)
+         -> ai-roundtable's session engine answers it with a recommendation
+            (a scripted backend stands in for the LLM agents)
+
+OTF-1 packets are checked with telemetry-protocol's own validator, so every
+timestamp is held to OTF-1's rules (a real RFC 3339 instant, UTC year 0000 to
+9999), not only to the schema's shape. ADV-1 timestamps, which ADV-1 defines
+as the same shape as OTF-1's, are held to the same rule.
 
 Expects sibling checkouts under --workspace (default: the folder holding this
 repo): outpost-core, satnav-swarm, space-reclamation, ai-roundtable,
-telemetry-protocol. Needs `pip install jsonschema`; for the last step also
-`pip install -r ai-roundtable/jac/requirements.txt`.
+telemetry-protocol. Needs only `pip install jsonschema`.
 
     python integration/run_scenario.py [--workspace DIR] [--quiet]
 """
 import argparse
+import importlib.util
 import json
 import math
 import sys
@@ -27,39 +32,50 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPOS = ["outpost-core", "satnav-swarm", "space-reclamation", "ai-roundtable", "telemetry-protocol"]
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _load_file(name: str, path: Path):
+    """Import one file as module `name`. telemetry-protocol and ai-roundtable
+    both ship a tools/validate.py, so they cannot both be imported by path."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def load_modules(workspace: Path):
     missing = [r for r in REPOS if not (workspace / r).is_dir()]
     if missing:
         raise SystemExit(f"missing sibling checkouts under {workspace}: {', '.join(missing)}")
-    for r in ("outpost-core", "satnav-swarm"):
+    for r in ("outpost-core", "satnav-swarm", "space-reclamation/tools", "ai-roundtable"):
         sys.path.insert(0, str(workspace / r))
-    for r in ("space-reclamation/tools", "ai-roundtable/tools"):
-        sys.path.insert(0, str(workspace / r))
-    import jsonschema
     import otf1_bridge
     import outpost_core
     import satnav_swarm
-    import validate as adv_validate
-    schema = json.loads((workspace / "telemetry-protocol/schema/otf-1.schema.json").read_text(encoding="utf-8"))
-    return jsonschema, otf1_bridge, outpost_core, satnav_swarm, adv_validate, schema
+    otf1 = _load_file("otf1_validate", workspace / "telemetry-protocol/tools/validate.py")
+    adv = _load_file("adv1_validate", workspace / "ai-roundtable/tools/validate.py")
+    return otf1, otf1_bridge, outpost_core, satnav_swarm, adv
 
 
 def run(workspace: Path, log=print) -> dict:
-    jsonschema, bridge, outpost, satnav, adv, otf1 = load_modules(workspace)
-    otf1_validator = jsonschema.Draft202012Validator(otf1)
+    otf1, bridge, outpost, satnav, adv = load_modules(workspace)
+    otf1_validator = otf1.make_validator()
     checked = []
 
     def ok(name, pkt):
-        errs = list(otf1_validator.iter_errors(pkt))
-        assert not errs, f"{name} is not valid OTF-1: {errs[0].message}"
+        errs = otf1.problems(otf1_validator, pkt)
+        assert not errs, f"{name} is not valid OTF-1:\n" + "\n".join(errs)
         checked.append(name)
         log(f"  valid OTF-1 {pkt.get('kind', 'event'):<10} {name}")
         return pkt
 
     now = datetime(2026, 11, 21, 12, 0, 0, tzinfo=timezone.utc)
     fmt = outpost.advisory.fmt
+
+    log("0. timestamps: outpost-core writes what telemetry-protocol reads")
+    probe = json.loads((workspace / "telemetry-protocol/examples/node-status.json").read_text(encoding="utf-8"))
+    check_timestamp_rules(otf1, otf1_validator, fmt, now, probe)
     entry = json.loads((workspace / "space-reclamation/data/examples/example-entry.json").read_text(encoding="utf-8"))
 
     log("1. space-reclamation -> assignment")
@@ -112,6 +128,7 @@ def run(workspace: Path, log=print) -> dict:
     request = outpost.contention_to_advisory(contention, "depot-1", now, now + timedelta(hours=1))
     problems = adv.check(request)
     assert not problems, problems
+    adv1_timestamps_ok(otf1, request, "timestamp", "decideBy")
     log(f"   advisory {request['id']}: default '{request['defaultChoice']}' stands unless a human approves")
 
     emergency = outpost.DockingCoordinator([outpost.Port("P0")]).schedule([
@@ -119,61 +136,101 @@ def run(workspace: Path, log=print) -> dict:
     assert outpost.contention_to_advisory(emergency.contentions[0], "depot-1", now, now + timedelta(hours=1)) is None
     log("   emergency contention stays deterministic (Tier 0): no advisory generated")
 
-    log("5. ai-roundtable: that same request through the Jac engine (scripted models stand in for LLMs)")
-    recommendation = run_roundtable(workspace, request, now, adv, log)
+    log("5. ai-roundtable: that same request through the session engine (scripted agents)")
+    recommendation = run_roundtable(request, now, adv, otf1, log)
 
     return {"otf1_packets_checked": checked, "feedstock": summary, "advisory": request,
             "recommendation": recommendation}
 
 
-def run_roundtable(workspace: Path, request: dict, now: datetime, adv, log):
-    """Run the roundtable engine on `request` and check what comes back against the ADV-1
-    contract. The models are byllm's scripted `mockllm`, so this proves the plumbing between
-    the repos (not that any real model reasons well). Returns None, with a note, when jaclang
-    or byllm is not installed."""
+def check_timestamp_rules(otf1, validator, fmt, now: datetime, probe: dict):
+    """The fleet agrees on what a timestamp is: outpost-core's writer and
+    telemetry-protocol's reader round-trip, and the validator used for every
+    packet below refuses instants OTF-1 refuses (so a bad clock fails here
+    instead of passing as a well-shaped string)."""
+    for t in (now, now + timedelta(milliseconds=250), datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc)):
+        text = fmt(t)
+        ms = otf1.parse_timestamp_ms(text)
+        assert ms is not None and ms == (t - EPOCH) // timedelta(milliseconds=1), text
     try:
-        import jaclang  # noqa: F401  (installs the .jac import hook; must precede byllm)
-        from byllm.lib import MockRawResponse, Model
-    except ImportError:
-        log("   skipped: pip install -r ai-roundtable/jac/requirements.txt to run the engine here")
-        return None
-    sys.path.insert(0, str(workspace / "ai-roundtable" / "jac"))
-    from roundtable.brain import Brain
-    from roundtable.clock import Clock
-    from roundtable.engine import RunConfig, run_session
-    from roundtable.roster import AgentSeat, Roster
-    from roundtable.spec import AgentSpec
+        fmt(datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(timedelta(hours=-1))))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an instant in the UTC year 10000 was given an OTF-1 form")
+    assert not otf1.problems(validator, {**probe, "timestamp": fmt(now)}), "probe packet should be valid"
+    for bad in ("2026-02-30T00:00:00Z", "10000-01-01T00:00:00Z", "9999-12-31T23:59:59-01:00"):
+        assert otf1.problems(validator, {**probe, "timestamp": bad}), f"validator accepted timestamp {bad}"
 
-    def say(**fields):
-        return MockRawResponse(content=json.dumps(fields))
 
-    def seat(role, outputs, critic=False):
-        spec = AgentSpec(role=role, brief=f"{role} (scripted)", model_name="mockllm",
-                         temperature=0.2, critic=critic, topics=[])
-        return AgentSeat(spec=spec, brain=Brain(model=Model(model_name="mockllm", config={"outputs": outputs})))
+def adv1_timestamps_ok(otf1, packet: dict, *fields):
+    for f in fields:
+        assert otf1.parse_timestamp_ms(packet[f]) is not None, \
+            f"ADV-1 {packet['kind']} {f} {packet[f]!r} is not an OTF-1 timestamp"
 
-    def position(choice, conf):
-        return say(choice=choice, rationale="scripted", confidence=conf, risks=[], references=[])
 
-    def vote(choice, conf):
-        return say(choice=choice, rationale="scripted", confidence=conf)
+def run_roundtable(request: dict, now: datetime, adv, otf1, log):
+    """Run ai-roundtable's session engine on `request` and check what comes back
+    against the ADV-1 contract. The agents are a ScriptedBackend, so this proves
+    the plumbing between the repos (not that any real model reasons well).
+    Then check the two ways the request's defaultChoice is meant to stand: a
+    roundtable that cannot reach an answer, and a request whose decideBy has
+    passed."""
+    import roundtable
 
-    seats = [
-        seat("Logistics Officer", [position("swap", 0.7), position("swap", 0.7), vote("swap", 0.7)]),
-        seat("Resource Economist", [position("swap", 0.6), position("swap", 0.6), vote("swap", 0.6)]),
-        seat("Safety Officer", [say(issues=["arrival ETA for M1 is uncertain"], blocks=[], cases=[]),
-                                vote("default", 0.5)], critic=True),
-    ]
-    roster = Roster(seats=seats, briefer=seat("Briefer", ["Scripted briefing."]))
-    outcome = run_session(request, roster, RunConfig(), Clock(fixed=now))
-    assert outcome.status == "recommended", outcome.reasons
-    rec = outcome.recommendation
+    def proposal(choice, conf, why):
+        return {"choice": choice, "rationale": why, "risks": [], "confidence": conf}
+
+    script = {
+        "propose": {
+            "Logistics Officer": [proposal("swap", 0.6, "M1's cargo is needed first"),
+                                  proposal("swap", 0.7, "A1 can wait with no mission impact")],
+            "Resource Economist": [proposal("swap", 0.7, "Less idle power draw at the depot")],
+        },
+        "critique": {"Safety Officer": {
+            "issues": ["M1's arrival ETA is less certain than A1's"],
+            "test_matrix": [{"case": "M1 arrives late", "risk": "port P0 sits idle",
+                             "mitigation": "revert to A1 first if M1's ETA slips"}]}},
+        "vote": {
+            "Logistics Officer": {"choice": "swap", "rationale": "cargo first", "confidence": 0.7},
+            "Resource Economist": {"choice": "swap", "rationale": "power", "confidence": 0.7},
+            "Safety Officer": {"choice": "default", "rationale": "ETA uncertainty", "confidence": 0.5},
+        },
+    }
+    result = roundtable.run_session(request, roundtable.ScriptedBackend(script), now=now)
+    rec = result.recommendation
     problems = adv.check(rec, request)
     assert not problems, problems
-    assert rec["requiresHumanApproval"] is True and rec["recommendation"] in {"default", "swap"}
-    log(f"   valid ADV-1 recommendation: '{rec['recommendation']}' by {rec['process']['basis']}; "
-        f"{rec['nextActions'][0]}")
+    adv1_timestamps_ok(otf1, rec, "timestamp")
+    assert result.problems == [], result.problems
+    assert rec["requestId"] == request["id"]
+    assert rec["requiresHumanApproval"] is True and rec["recommendation"] == "swap"
+    log(f"   valid ADV-1 recommendation: '{rec['recommendation']}' from {', '.join(result.participants)}")
+    log(f"   {rec['nextActions'][0]}")
+
+    # No agent votes: no quorum, so no recommendation and the default stands.
+    silent = {**script, "vote": {}}
+    try:
+        roundtable.run_session(request, roundtable.ScriptedBackend(silent), now=now)
+    except roundtable.NoRecommendation:
+        log(f"   no quorum: no recommendation, '{request['defaultChoice']}' stands")
+    else:
+        raise AssertionError("a roundtable with no valid votes still recommended something")
+
+    # Asked after decideBy: refused, so a late roundtable cannot override the default.
+    late = just_after(request["decideBy"], otf1)
+    try:
+        roundtable.run_session(request, roundtable.ScriptedBackend(script), now=late)
+    except roundtable.RequestRejected:
+        log(f"   after decideBy: request refused, '{request['defaultChoice']}' stands")
+    else:
+        raise AssertionError("the roundtable answered a request whose decideBy had passed")
     return rec
+
+
+def just_after(text: str, otf1) -> datetime:
+    """One second past an OTF-1 timestamp, as a datetime."""
+    return EPOCH + timedelta(milliseconds=otf1.parse_timestamp_ms(text) + 1000)
 
 
 def main(argv=None):

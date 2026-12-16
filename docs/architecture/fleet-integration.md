@@ -55,24 +55,36 @@ From `starlifter-os/docs/ai-advisory-layer-draft.md`:
 - OTF-1 `location` has no coordinates, only altitude/inclination/zone, so a
   position fix can be reported coarsely but not fully. Relative formation
   data (satnav-swarm's main output for a swarm) has no OTF-1 home yet.
-- The Jac roundtable engine consumes ADV-1 requests and is checked here, but
-  only against scripted models: it has never been run against a live LLM
-  provider, and its prompts and roles are first drafts (see ai-roundtable's
-  README). Nothing yet carries a human's approval back to the requester.
+- ai-roundtable's session engine (the `roundtable` Python package) consumes
+  ADV-1 requests and is checked here, but only with scripted agents: it has
+  never been run against a live LLM provider, its roles are first drafts, and
+  its Jac walker is not yet type-checked (see ai-roundtable's README).
+  Nothing yet carries a human's approval back to the requester.
 
 ## Running the scenario
 
 Check out the repos side by side, then:
 
 ```
-pip install jsonschema -r ai-roundtable/jac/requirements.txt   # Python >= 3.12
+pip install jsonschema
 python design-studies/integration/run_scenario.py
 ```
 
 Needs siblings `outpost-core`, `satnav-swarm`, `space-reclamation`,
-`ai-roundtable` and `telemetry-protocol`. Every packet it builds is
-validated against the real OTF-1 schema. Without the second requirements file
-the last step (the roundtable engine) is skipped.
+`ai-roundtable` and `telemetry-protocol`. Every packet it builds is checked
+with telemetry-protocol's own validator (`tools/validate.py`), which holds
+timestamps to OTF-1's rules (a real date and time, UTC year 0000 to 9999)
+rather than only to the schema's string shape. ADV-1 timestamps, which ADV-1
+defines as the same shape as OTF-1's, are held to the same rule.
+
+What the scenario proves about the roundtable:
+
+- A scripted session on the depot's own request produces a recommendation
+  that passes ADV-1's checks and still requires human approval.
+- A session with no valid votes produces no recommendation, so the request's
+  `defaultChoice` stands.
+- A request asked after its `decideBy` is refused, so a late roundtable
+  cannot override the default.
 
 ### In CI
 
